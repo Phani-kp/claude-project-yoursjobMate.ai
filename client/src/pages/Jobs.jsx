@@ -135,18 +135,29 @@ export default function Jobs() {
     return p.toString();
   }, [filters]);
 
+  // Changing a filter cancels the previous load, so a slow older response can't overwrite newer results.
+  const loading = useRef(null);
   const load = useCallback(() => {
+    loading.current?.abort();
+    const { signal } = (loading.current = new AbortController());
+    const qs = query();
     setData(null);
-    api(`/jobs?${query()}`).then(setData).catch((e) => setData({ total: 0, jobs: [], error: e.message }));
-    api(`/jobs/facets?${query()}`).then(setFacets).catch(() => {});
+    api(`/jobs?${qs}`, { signal }).then(setData).catch((e) => signal.aborted || setData({ total: 0, jobs: [], error: e.message }));
+    api(`/jobs/facets?${qs}`, { signal }).then(setFacets).catch(() => {});
   }, [query]);
-  useEffect(load, [load]);
+  useEffect(() => { load(); return () => loading.current?.abort(); }, [load]);
 
   const more = async () => {
     setLoadingMore(true);
+    const { signal } = loading.current || {};
     try {
-      const page = await api(`/jobs?${query(data.jobs.length)}`);
-      setData((d) => ({ ...d, jobs: [...d.jobs, ...page.jobs.filter((j) => !d.jobs.some((x) => x.id === j.id))] }));
+      const page = await api(`/jobs?${query(data.jobs.length)}`, { signal });
+      setData((d) => {
+        const have = new Set(d.jobs.map((j) => j.id));
+        return { ...d, jobs: [...d.jobs, ...page.jobs.filter((j) => !have.has(j.id))] };
+      });
+    } catch (e) {
+      if (!signal?.aborted) throw e;
     } finally { setLoadingMore(false); }
   };
 

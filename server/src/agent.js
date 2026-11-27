@@ -9,13 +9,18 @@ export const setIo = (server) => { io = server; };
 
 const emit = (userId, event, payload) => io?.to(`user:${userId}`).emit(event, payload);
 
+// Every profile column except resume_data: the uploaded file (up to 5 MB) is only read by the download route,
+// so it is never pulled from the database on the many requests that just need the profile.
+const PROFILE_COLS = ['user_id', 'headline', 'phone', 'linkedin', 'resume_text', 'resume_file', 'resume_mime', 'skills', 'titles', 'locations',
+  'remote_only', 'experience_years', 'min_salary', 'auto_apply', 'daily_limit', 'min_match', 'resume_evidence'].join(', ');
+
 /** The user's profile, without the stored resume file itself. */
 export async function getProfile(userId) {
-  const row = await db.get('SELECT * FROM profiles WHERE user_id = ?', userId);
-  if (!row) return row;
-  const { resume_data: _file, ...profile } = row;
-  return { ...profile, resume_evidence: normalizeExperienceEntries(profile.resume_evidence) };
+  const profile = await db.get(`SELECT ${PROFILE_COLS} FROM profiles WHERE user_id = ?`, userId);
+  return profile && { ...profile, resume_evidence: normalizeExperienceEntries(profile.resume_evidence) };
 }
+const getUser = (userId) => db.get('SELECT id, name, email FROM users WHERE id = ?', userId);
+const getJobRow = (jobId) => db.get('SELECT * FROM jobs WHERE id = ?', jobId);
 export const getApplication = (id, userId) => db.get('SELECT * FROM applications WHERE id = ? AND user_id = ?', id, userId);
 
 export async function logEvent(userId, applicationId, type, message) {
@@ -67,11 +72,7 @@ export async function getTailoredResume(userId, jobId, inputs) {
   const row = await db.get('SELECT * FROM tailored_resumes WHERE user_id = ? AND job_id = ?', userId, jobId);
   if (!row) return null;
   if (!inputs) {
-    const [profile, user, job] = await Promise.all([
-      getProfile(userId),
-      db.get('SELECT id, name, email FROM users WHERE id = ?', userId),
-      db.get('SELECT * FROM jobs WHERE id = ?', jobId),
-    ]);
+    const [profile, user, job] = await Promise.all([getProfile(userId), getUser(userId), getJobRow(jobId)]);
     inputs = { resumeText: profile?.resume_text, profile, user, job };
   }
   return isTailoredReportCurrent(row.report, inputs) ? parseTailored(row) : null;
@@ -84,12 +85,10 @@ export async function getTailoredResume(userId, jobId, inputs) {
  */
 export async function tailorForJob(userId, jobId, confirmedSkills, learningSkills) {
   await ensureJobDetails(jobId);
-  const job = await db.get('SELECT * FROM jobs WHERE id = ?', jobId);
+  const needChoices = confirmedSkills === undefined || learningSkills === undefined;
+  const [job, user, profile, saved] = await Promise.all([getJobRow(jobId), getUser(userId), getProfile(userId), needChoices && getSavedResumeChoices(userId, jobId)]);
   if (!job) throw Object.assign(new Error('Job not found'), { status: 404, expose: true });
-  const user = await db.get('SELECT id, name, email FROM users WHERE id = ?', userId);
-  const profile = await getProfile(userId);
-  if (confirmedSkills === undefined || learningSkills === undefined) {
-    const saved = await getSavedResumeChoices(userId, jobId);
+  if (needChoices) {
     if (confirmedSkills === undefined) confirmedSkills = saved.confirmed;
     if (learningSkills === undefined) learningSkills = saved.learning;
   }
@@ -99,11 +98,7 @@ export async function tailorForJob(userId, jobId, confirmedSkills, learningSkill
     evidenceMap: t.evidenceMap, refinement: t.refinement,
     inputFingerprint: t.inputFingerprint, scoringVersion: t.scoringVersion, skillChoices: t.skillChoices,
   };
-  const [latestProfile, latestUser, latestJob] = await Promise.all([
-    getProfile(userId),
-    db.get('SELECT id, name, email FROM users WHERE id = ?', userId),
-    db.get('SELECT * FROM jobs WHERE id = ?', jobId),
-  ]);
+  const [latestProfile, latestUser, latestJob] = await Promise.all([getProfile(userId), getUser(userId), getJobRow(jobId)]);
   if (!latestProfile || !latestUser || !latestJob || getResumeInputFingerprint({
     resumeText: latestProfile.resume_text, profile: latestProfile, user: latestUser, job: latestJob,
   }) !== t.inputFingerprint) {
@@ -132,10 +127,8 @@ async function submit(job) {
 /** Queue -> tailor cover letter -> submit, emitting each step in real time. */
 export async function applyToJob(userId, jobId, method = 'auto') {
   await ensureJobDetails(jobId);
-  const job = await db.get('SELECT * FROM jobs WHERE id = ?', jobId);
+  const [job, user, profile] = await Promise.all([getJobRow(jobId), getUser(userId), getProfile(userId)]);
   if (!job) throw new Error('Job not found');
-  const user = await db.get('SELECT id, name, email FROM users WHERE id = ?', userId);
-  const profile = await getProfile(userId);
   // ON CONFLICT makes double-clicks and overlapping agent runs safe: only one application per job is ever created.
   const { rows: [created] } = await db.run(`INSERT INTO applications (user_id, job_id, title, company, location, url, status, match_score, method)
     VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?) ON CONFLICT (user_id, job_id) DO NOTHING RETURNING *`,
@@ -172,10 +165,9 @@ export async function runAgentForUser(userId) {
   if (running.has(userId)) return { skipped: true };
   running.add(userId);
   try {
-    const profile = await getProfile(userId);
+    const [profile, { c: today }] = await Promise.all([getProfile(userId), db.get(`SELECT COUNT(*) AS c FROM applications
+      WHERE user_id = ? AND method = 'auto' AND (created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date`, userId)]);
     if (!profile) return { applied: 0 };
-    const { c: today } = await db.get(`SELECT COUNT(*) AS c FROM applications
-      WHERE user_id = ? AND method = 'auto' AND (created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date`, userId);
     const budget = Math.max(0, profile.daily_limit - today);
     if (!budget) return { applied: 0, reason: 'Daily limit reached' };
     const candidates = (await rankedJobsFor(userId, profile, { onlyNew: true, limit: 200 }))

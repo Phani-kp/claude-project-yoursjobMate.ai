@@ -92,11 +92,16 @@ const SEMANTIC = {
   'data visualization': /\b(?:built|created|designed|developed|produced)\b[^\n.!?]{0,100}\b(?:charts?|graphs?|data visuali[sz]ations?)\b|\b(?:built|created|designed|developed)\b[^\n.!?]{0,80}\bdashboards?\b[^\n.!?]{0,100}\b(?:charts?|graphs?|visuali[sz](?:e|ation|ations)|metrics|kpis?)\b/i,
 };
 export const hasTerm = (text, term) => [term, ...(ALIASES_OF[term] || [])].some((value) => termRe(value).test(String(text || '')));
-const listedTerm = (text, term) => new RegExp(`(?:^|[,;/|•(:]\\s*)${escapeRe(term)}\\s*(?=[,;/|•)]|$)`, 'im').test(text);
+// Only the few AMBIGUOUS terms use these, so the regexes are built once each.
+const AMBIGUOUS_RE = new Map([...AMBIGUOUS].map((term) => [term, [
+  new RegExp(`(?:^|[,;/|•(:]\\s*)${escapeRe(term)}\\s*(?=[,;/|•)]|$)`, 'im'),
+  new RegExp(`\\b(?:programming(?: language)?|coding|proficien(?:t|cy) in|experience with|written in|developed in)\\s+${escapeRe(term)}(?=$|[^a-z0-9+#])`, 'i'),
+]]));
 function directMatch(text, term) {
   const alias = (ALIASES_OF[term] || []).some((word) => termRe(word).test(text));
   if (AMBIGUOUS.has(term)) {
-    return alias || listedTerm(text, term) || new RegExp(`\\b(?:programming(?: language)?|coding|proficien(?:t|cy) in|experience with|written in|developed in)\\s+${escapeRe(term)}(?=$|[^a-z0-9+#])`, 'i').test(text);
+    const [listed, stated] = AMBIGUOUS_RE.get(term);
+    return alias || listed.test(text) || stated.test(text);
   }
   return hasTerm(text, term) || Boolean(SEMANTIC[term]?.test(text));
 }
@@ -309,17 +314,20 @@ export const TARGET_SCORE = 85;
 export const PRIORITY_WEIGHT = { required: 1, unspecified: 0.6, preferred: 0.35 };
 const weigh = (groups) => groups.reduce((sum, group) => sum + (PRIORITY_WEIGHT[group.priority] ?? PRIORITY_WEIGHT.unspecified), 0);
 const matchedShare = (groups) => (groups.length ? weigh(groups.filter((group) => group.status === 'matched')) / weigh(groups) : 0);
-/** Heuristic matching, not an employer's proprietary ATS score or a hiring guarantee. */
-export function atsReport(resumeText, job) {
-  const text = String(resumeText || '');
+// Everything in a report that depends only on the resume. A job list scores one resume against hundreds of jobs,
+// so this is worked out once per resume rather than once per job. Bounded, like the other caches here.
+const RESUME_CACHE = new Map();
+function resumeAnalysis(text) {
+  const cached = RESUME_CACHE.get(text);
+  if (cached) return cached;
   const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
   const sections = new Set(lines.map(sectionOf).filter(Boolean));
   const words = text.split(/\s+/).filter(Boolean).length;
   const separated = splitLearning(text);
   const evidence = separated.proficiency;
-  const learningTerms = ALL_TERMS.filter((term) => directMatch(separated.learning, term)
-    || (IMPLIED_BY[term] || []).some((specific) => directMatch(separated.learning, specific)));
-  const checks = [
+  const learningTerms = Object.freeze(ALL_TERMS.filter((term) => directMatch(separated.learning, term)
+    || (IMPLIED_BY[term] || []).some((specific) => directMatch(separated.learning, specific))));
+  const checks = Object.freeze([
     { label: 'Has an email address', ok: /[^\s@]+@[^\s@]+\.[a-z]{2,}/i.test(text), tip: 'Put your email at the top so recruiters can contact you.' },
     { label: 'Has a phone number', ok: /(\+?\d[\d\s().-]{8,}\d)/.test(text), tip: 'Add a phone number next to your email.' },
     { label: 'Has a Summary section', ok: sections.has('summary'), tip: 'Add a 2–4 line "Summary" at the top that names your target role and top skills.' },
@@ -328,26 +336,44 @@ export function atsReport(resumeText, job) {
     { label: 'Has an Education section', ok: sections.has('education'), tip: 'Add an "Education" heading, even if it is short.' },
     { label: 'Good length (300–1,200 words)', ok: words >= 300 && words <= 1200, tip: words < 300 ? 'Add more detail about what you did and achieved.' : 'Trim to the most relevant 1–2 pages.' },
     { label: 'Uses numbers to show impact', ok: (text.match(/\d+\s?(%|percent|x\b|\+|k\b|users|customers|clients|million|hours|days|teams|projects)/gi) || []).length >= 2, tip: 'Quantify results, for example "cut load time by 40%".' },
-  ];
+  ].map(Object.freeze));
+  // Whether the resume shows a skill, remembered per term: most jobs ask for the same few dozen skills.
+  const hits = new Map();
+  const has = (term) => {
+    let hit = hits.get(term);
+    if (hit === undefined) hits.set(term, hit = textHas(evidence, term));
+    return hit;
+  };
+  const analysis = { checks, words, learningTerms, evidence, lower: evidence.toLowerCase(), has, formatOk: checks.filter((check) => check.ok).length };
+  if (RESUME_CACHE.size >= 32) RESUME_CACHE.delete(RESUME_CACHE.keys().next().value);
+  RESUME_CACHE.set(text, analysis);
+  return analysis;
+}
+
+/** Heuristic matching, not an employer's proprietary ATS score or a hiring guarantee. */
+export function atsReport(resumeText, job) {
+  const { checks: frozenChecks, words, learningTerms: frozenLearning, lower, has, formatOk } = resumeAnalysis(String(resumeText || ''));
+  // Callers get their own arrays, so nothing they do to a report can leak into the cached analysis.
+  const checks = frozenChecks.map((check) => ({ ...check }));
+  const learningTerms = [...frozenLearning];
   if (!job) return { checks, words, learningTerms };
   const { hard, soft, requirements: groups } = jobKeywords(job);
   const requirements = groups.map((group) => {
-    const matchedTerms = group.terms.filter((term) => textHas(evidence, term));
+    const matchedTerms = group.terms.filter(has);
     return { ...group, matchedTerms, status: matchedTerms.length ? 'matched' : 'missing' };
   });
   const hardGroups = requirements.filter((group) => group.kind === 'hard');
   const softGroups = requirements.filter((group) => group.kind === 'soft');
-  const hardHit = hard.filter((term) => textHas(evidence, term));
-  const softHit = soft.filter((term) => textHas(evidence, term));
+  const hardHit = hard.filter(has);
+  const softHit = soft.filter(has);
   const tWords = titleWords(job.title);
-  const lower = evidence.toLowerCase();
   const titleHit = tWords.filter((word) => new RegExp(`\\b${escapeRe(word)}(?=$|[^a-z0-9])`, 'i').test(lower));
   const parts = {
     hardSkills: { weight: 55, matched: hardGroups.filter((group) => group.status === 'matched').length, total: hardGroups.length, share: matchedShare(hardGroups) },
     title: { weight: 15, matched: titleHit.length, total: tWords.length },
     // One passing mention of a soft skill should not decide a tenth of the score: full weight needs three or more.
     softSkills: { weight: Math.min(10, Math.round(10 * softGroups.length / 3)), matched: softGroups.filter((group) => group.status === 'matched').length, total: softGroups.length, share: matchedShare(softGroups) },
-    format: { weight: 20, matched: checks.filter((check) => check.ok).length, total: checks.length },
+    format: { weight: 20, matched: formatOk, total: checks.length },
   };
   const used = Object.values(parts).filter((part) => part.total > 0);
   const totalWeight = used.reduce((sum, part) => sum + part.weight, 0);

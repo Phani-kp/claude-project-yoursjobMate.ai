@@ -137,8 +137,12 @@ const BOARD_RANK = (alias) => `CASE ${alias}.source_key WHEN 'jsearch' THEN 1 WH
  */
 export async function removeDuplicates() {
   // Rows saved before dedupe_key existed get their key here, so duplicates are caught on the first run too.
-  for (const row of await db.all(`SELECT id, company, title FROM jobs WHERE (dedupe_key IS NULL OR dedupe_key = '') AND source_key IN ${JOB_BOARDS}`)) {
-    await db.run('UPDATE jobs SET dedupe_key = ? WHERE id = ?', dedupeKey(row.company, row.title), row.id);
+  // One UPDATE per 500 rows instead of one per row.
+  const missing = await db.all(`SELECT id, company, title FROM jobs WHERE (dedupe_key IS NULL OR dedupe_key = '') AND source_key IN ${JOB_BOARDS}`);
+  for (let i = 0; i < missing.length; i += 500) {
+    const batch = missing.slice(i, i + 500);
+    await db.run(`UPDATE jobs SET dedupe_key = k.key FROM unnest(?::int[], ?::text[]) AS k(id, key) WHERE jobs.id = k.id`,
+      batch.map((r) => r.id), batch.map((r) => dedupeKey(r.company, r.title)));
   }
   const employer = await db.run(`DELETE FROM jobs WHERE source_key IN ${JOB_BOARDS} AND ${UNREFERENCED}
     AND EXISTS (SELECT 1 FROM jobs b WHERE b.id <> jobs.id AND b.source_key ~ '^(greenhouse|lever|ashby|workday|smartrecruiters|workable|amazon)'
@@ -175,24 +179,35 @@ const words = (s) => (s || '').toLowerCase().split(/[^a-z0-9+#.]+/).filter((w) =
  * Scores how well a job fits a profile, 0-100.
  * 45% job-title similarity, 40% skill coverage, 15% location / remote fit.
  */
+// The profile side of matchScore, worked out once per profile object rather than once per job scored.
+const PREFS = new WeakMap();
+function prefsOf(profile) {
+  let p = PREFS.get(profile);
+  if (!p || p.titlesRaw !== profile.titles || p.skillsRaw !== profile.skills || p.locsRaw !== profile.locations) {
+    const titles = csv(profile.titles);
+    p = {
+      titlesRaw: profile.titles, skillsRaw: profile.skills, locsRaw: profile.locations,
+      hasTitles: titles.length > 0,
+      titleWords: titles.map(words).filter((tw) => tw.length),
+      skills: csv(profile.skills).map((s) => s.toLowerCase()),
+      locs: csv(profile.locations).map((l) => l.toLowerCase()),
+    };
+    PREFS.set(profile, p);
+  }
+  return p;
+}
+
 export function matchScore(job, profile) {
-  const titles = csv(profile.titles);
-  const skills = csv(profile.skills).map((s) => s.toLowerCase());
+  const { hasTitles, titleWords, skills, locs } = prefsOf(profile);
   const jobTitle = new Set(words(job.title));
   const haystack = `${job.title} ${job.tags} ${job.description}`.toLowerCase();
 
   let titleScore = 0;
-  for (const t of titles) {
-    const tw = words(t);
-    if (!tw.length) continue;
-    const hit = tw.filter((w) => jobTitle.has(w)).length / tw.length;
-    titleScore = Math.max(titleScore, hit);
-  }
-  if (!titles.length) titleScore = 0.5;
+  for (const tw of titleWords) titleScore = Math.max(titleScore, tw.filter((w) => jobTitle.has(w)).length / tw.length);
+  if (!hasTitles) titleScore = 0.5;
 
   const skillScore = skills.length ? skills.filter((s) => haystack.includes(s)).length / Math.min(skills.length, 8) : 0.5;
 
-  const locs = csv(profile.locations).map((l) => l.toLowerCase());
   let locScore;
   if (profile.remote_only) locScore = job.remote ? 1 : 0;
   else if (!locs.length) locScore = 1;
@@ -289,20 +304,24 @@ export async function searchJobs(userId, profile, f) {
   const { sql, params } = whereFor(userId, f);
   const joins = `LEFT JOIN applications a ON a.job_id = j.id AND a.user_id = ? LEFT JOIN saved_jobs s ON s.job_id = j.id AND s.user_id = ?`;
   const select = `SELECT ${LIST_COLS}, a.id AS application_id, a.status AS application_status, (s.job_id IS NOT NULL) AS saved`;
-  const { c: total } = await db.get(`SELECT COUNT(*) AS c FROM jobs j WHERE ${sql}`, ...params);
+  // The count and the page are independent, so they run side by side.
+  const counted = db.get(`SELECT COUNT(*) AS c FROM jobs j WHERE ${sql}`, ...params).then((r) => r.c);
   if (f.sort === 'recent') {
-    const rows = await db.all(`${select} FROM jobs j ${joins} WHERE ${sql} ORDER BY j.posted_ts DESC, j.id DESC LIMIT ? OFFSET ?`, userId, userId, ...params, f.limit, f.offset);
-    const scored = await db.all(`SELECT id, title, tags, description, location, states, remote FROM jobs WHERE id = ANY(?::int[])`, rows.map((r) => r.id));
-    const score = Object.fromEntries(scored.map((j) => [j.id, matchScore(j, profile)]));
-    const ats = hasResume(profile) ? Object.fromEntries(scored.map((j) => [j.id, atsOf(profile, j)])) : {};
-    return { total, jobs: rows.map((r) => shape({ ...r, match_score: score[r.id] ?? 0, ats_score: ats[r.id] ?? null })) };
+    // The description is fetched with the page (for scoring) and dropped before the response.
+    const [total, rows] = await Promise.all([counted,
+      db.all(`${select}, j.description FROM jobs j ${joins} WHERE ${sql} ORDER BY j.posted_ts DESC, j.id DESC LIMIT ? OFFSET ?`, userId, userId, ...params, f.limit, f.offset)]);
+    const withAts = hasResume(profile);
+    return { total, jobs: rows.map(({ description, ...r }) => {
+      const j = { ...r, description };
+      return shape({ ...r, match_score: matchScore(j, profile), ats_score: withAts ? atsOf(profile, j) : null });
+    }) };
   }
   if (f.sort === 'ats' && hasResume(profile)) {
-    const rows = await db.all(`${select}, j.description FROM jobs j ${joins} WHERE ${sql} ORDER BY j.posted_ts DESC LIMIT 600`, userId, userId, ...params);
+    const [total, rows] = await Promise.all([counted, db.all(`${select}, j.description FROM jobs j ${joins} WHERE ${sql} ORDER BY j.posted_ts DESC LIMIT 600`, userId, userId, ...params)]);
     const ranked = rows.map((r) => ({ ...r, ats_score: atsOf(profile, r), match_score: matchScore(r, profile) })).sort((a, b) => b.ats_score - a.ats_score || (b.posted_at > a.posted_at ? 1 : -1));
     return { total: Math.min(total, 600), jobs: ranked.slice(f.offset, f.offset + f.limit).map(({ description: _d, ...r }) => shape(r)) };
   }
-  const rows = await db.all(`${select}, j.description FROM jobs j ${joins} WHERE ${sql} ORDER BY j.posted_ts DESC LIMIT 1500`, userId, userId, ...params);
+  const [total, rows] = await Promise.all([counted, db.all(`${select}, j.description FROM jobs j ${joins} WHERE ${sql} ORDER BY j.posted_ts DESC LIMIT 1500`, userId, userId, ...params)]);
   const ranked = rows.map((r) => ({ ...r, match_score: matchScore(r, profile) })).sort((a, b) => b.match_score - a.match_score || (b.posted_at > a.posted_at ? 1 : -1));
   if (hasResume(profile)) for (const r of ranked.slice(f.offset, f.offset + f.limit)) r.ats_score = atsOf(profile, r);
   return { total, jobs: ranked.slice(f.offset, f.offset + f.limit).map(({ description: _d, ...r }) => shape(r)) };

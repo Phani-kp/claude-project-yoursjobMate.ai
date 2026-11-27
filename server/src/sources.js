@@ -441,8 +441,13 @@ const API_SYNC_EVERY_MS = Number(process.env.API_SYNC_EVERY_MS) || 6 * 60 * 60_0
  * extraBoards: companies users added in the app (company_boards table), on top of the built-in list.
  */
 export function sourceList(searchTerms = [], extraBoards = []) {
-  const boards = [...builtInBoards()];
-  for (const b of extraBoards) if (ATS[b.ats] && !boards.some((x) => x.ats === b.ats && x.token === b.token)) boards.push(b);
+  const boards = builtInBoards();
+  const keys = new Set(boards.map((b) => `${b.ats}:${b.token}`));
+  for (const b of extraBoards) {
+    if (!ATS[b.ats] || keys.has(`${b.ats}:${b.token}`)) continue;
+    keys.add(`${b.ats}:${b.token}`);
+    boards.push(b);
+  }
   const list = boards.map((b) => ({ key: `${b.ats}:${b.token}`, label: b.name, full: true, run: () => ATS[b.ats](b) }));
   list.push(
     { key: 'amazon', label: 'Amazon', full: false, run: amazon },

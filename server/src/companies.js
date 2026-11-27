@@ -84,20 +84,34 @@ export const COMPANY_BOARDS = {
 export const ATS_LABELS = { greenhouse: 'Greenhouse', lever: 'Lever', ashby: 'Ashby', smartrecruiters: 'SmartRecruiters', workday: 'Workday', workable: 'Workable' };
 
 /** Built-in boards, the verified list in moreCompanies.js, plus EXTRA_COMPANY_BOARDS, as { ats, token, name }. */
+// The lists are fixed, so the merged list is built once (again only if EXTRA_COMPANY_BOARDS changes).
+let cached = { extra: null, boards: [] };
 export function builtInBoards() {
+  const extra = process.env.EXTRA_COMPANY_BOARDS || '';
+  if (cached.extra !== extra) cached = { extra, boards: buildBoards(extra) };
+  // A fresh array each call, so a caller adding to it can't change the cached list.
+  return [...cached.boards];
+}
+
+function buildBoards(extra) {
   const boards = Object.entries(COMPANY_BOARDS).flatMap(([ats, list]) => Object.entries(list).map(([token, name]) => ({ ats, token, name })));
+  const keys = new Set(boards.map((b) => `${b.ats}:${b.token}`));
   // A company already listed above keeps its hand-checked board; the generated list only adds new companies.
   const names = new Set(boards.map((b) => b.name.toLowerCase()));
   for (const [ats, list] of Object.entries(MORE_COMPANY_BOARDS)) {
     for (const [token, name] of Object.entries(list)) {
-      if (!ATS_LABELS[ats] || names.has(name.toLowerCase()) || boards.some((b) => b.ats === ats && b.token === token)) continue;
+      if (!ATS_LABELS[ats] || names.has(name.toLowerCase()) || keys.has(`${ats}:${token}`)) continue;
       names.add(name.toLowerCase());
+      keys.add(`${ats}:${token}`);
       boards.push({ ats, token, name });
     }
   }
-  for (const entry of (process.env.EXTRA_COMPANY_BOARDS || '').split(',').map((s) => s.trim()).filter(Boolean)) {
+  for (const entry of extra.split(',').map((s) => s.trim()).filter(Boolean)) {
     const [ats, token, ...name] = entry.split(':');
-    if (ATS_LABELS[ats] && token && !boards.some((b) => b.ats === ats && b.token === token)) boards.push({ ats, token, name: name.join(':') || token });
+    if (ATS_LABELS[ats] && token && !keys.has(`${ats}:${token}`)) {
+      keys.add(`${ats}:${token}`);
+      boards.push({ ats, token, name: name.join(':') || token });
+    }
   }
   return boards;
 }

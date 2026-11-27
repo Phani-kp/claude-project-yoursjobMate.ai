@@ -4,10 +4,10 @@ const TOKEN_KEY = 'jobmate_token';
 export const getToken = () => localStorage.getItem(TOKEN_KEY);
 export const setToken = (t) => (t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY));
 
-export async function api(path, { method = 'GET', body, form } = {}) {
+export async function api(path, { method = 'GET', body, form, signal } = {}) {
   const headers = { Authorization: `Bearer ${getToken() || ''}` };
   if (body) headers['Content-Type'] = 'application/json';
-  const options = { method, headers, body: form || (body && JSON.stringify(body)) };
+  const options = { method, headers, body: form || (body && JSON.stringify(body)), signal };
   let res;
   try {
     res = await fetch(`/api${path}`, options);

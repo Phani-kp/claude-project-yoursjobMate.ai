@@ -1,6 +1,6 @@
 # YoursJobMate
 
-An AI job-search co-pilot, inspired by tools like NextGenApply. You set your preferences once. YoursJobMate then pulls fresh job listings, ranks them by how well they match you, writes a tailored cover letter for each one, applies on your behalf and tracks every application on a **real-time Applied Jobs dashboard**.
+An AI job-search co-pilot. You set your preferences once. YoursJobMate then pulls fresh job listings, ranks them by how well they match you, writes a tailored cover letter for each one, applies on your behalf and tracks every application on a **real-time Applied Jobs dashboard**.
 
 ## MVP features
 

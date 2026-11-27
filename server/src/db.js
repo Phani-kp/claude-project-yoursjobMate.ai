@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
 import { validateDatabaseConfig } from './config.js';
@@ -20,6 +21,20 @@ const toPg = (sql) => {
   let i = 0;
   return sql.replace(/\?/g, () => `$${++i}`);
 };
+
+/**
+ * Windows: OneDrive and some tools set the read-only attribute on folders. Windows itself ignores it for folders,
+ * but Node reports such a folder as unwritable and PGlite's file layer then refuses to create or remove anything
+ * inside ("could not remove old lock file postmaster.pid: Permission denied"). Clearing the flag changes no data.
+ */
+function clearReadOnlyFolders(dir) {
+  if (process.platform !== 'win32' || !fs.existsSync(dir)) return;
+  const walk = (d) => {
+    if (!(fs.statSync(d).mode & 0o200)) fs.chmodSync(d, 0o777);
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) if (entry.isDirectory()) walk(path.join(d, entry.name));
+  };
+  try { walk(dir); } catch (error) { console.warn(`[db] could not clear read-only folders in ${dir}: ${error.message}`); }
+}
 
 async function connect() {
   const databaseUrl = process.env.DATABASE_URL?.trim();
@@ -65,6 +80,7 @@ async function connect() {
   // Keep the same database whether invoked from the repo root or from server/.
   const dir = process.env.DB_PATH === ':memory:' ? undefined : path.resolve(import.meta.dirname, '..', process.env.DB_PATH?.trim() || 'data/pgdata');
   const release = dir ? acquireDataDirectoryLock(dir) : () => {};
+  if (dir) clearReadOnlyFolders(dir);
   const startupMessages = [];
   let initializing = true;
   let lite;
@@ -255,6 +271,12 @@ CREATE TABLE IF NOT EXISTS saved_jobs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, job_id)
 );
+
+-- Lookups by job alone: the clean-up's "never delete a job someone applied to or saved" checks run per job row,
+-- and the (user_id, job_id) keys above can't serve them. Same for an application's event timeline.
+CREATE INDEX IF NOT EXISTS idx_apps_job ON applications(job_id);
+CREATE INDEX IF NOT EXISTS idx_saved_job ON saved_jobs(job_id);
+CREATE INDEX IF NOT EXISTS idx_events_app ON events(application_id);
 
 -- Row-level security with no policies: blocks hosted auto-generated APIs (such as Supabase's public Data API)
 -- from reading these tables. The app's own connection owns the tables, so it is unaffected.

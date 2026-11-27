@@ -136,10 +136,10 @@ export function createApp() {
     const input = String(req.body?.query || '').trim().slice(0, 300);
     if (input.length < 2) return res.status(400).json({ error: 'Enter a company name or a careers-page link' });
     const fromLink = parseBoardUrl(input);
+    const builtInName = new Map(builtInBoards().map((b) => [`${b.ats}:${b.token}`, b.name]));
     let boards;
     if (fromLink) {
-      const existing = builtInBoards().find((b) => b.ats === fromLink.ats && b.token === fromLink.token);
-      const name = String(req.body?.name || '').trim() || existing?.name || fromLink.token.split('|')[0].replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+      const name = String(req.body?.name || '').trim() || builtInName.get(`${fromLink.ats}:${fromLink.token}`) || fromLink.token.split('|')[0].replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
       const counts = await verifyBoard({ ...fromLink, name }).catch(() => ({ jobs: 0, recent: 0 }));
       boards = counts.jobs ? [{ ...fromLink, name, ...counts }] : [];
     } else if (/^https?:\/\/|\.[a-z]{2,}\//i.test(input)) {
@@ -150,9 +150,9 @@ export function createApp() {
       boards = await discoverBoards(pretty);
     }
     // Use the built-in name when the company is already listed.
-    for (const b of boards) b.name = builtInBoards().find((x) => x.ats === b.ats && x.token === b.token)?.name || b.name;
+    for (const b of boards) b.name = builtInName.get(`${b.ats}:${b.token}`) || b.name;
     if (!boards.length) return res.json({ found: [], message: `We couldn't find a public job board for "${input}". Paste the link to its careers page instead (the page that lists its open jobs).` });
-    for (const b of boards) await db.run('INSERT INTO company_boards (ats, token, name, added_by) VALUES (?, ?, ?, ?) ON CONFLICT (ats, token) DO NOTHING', b.ats, b.token, b.name, req.user.id);
+    await Promise.all(boards.map((b) => db.run('INSERT INTO company_boards (ats, token, name, added_by) VALUES (?, ?, ?, ?) ON CONFLICT (ats, token) DO NOTHING', b.ats, b.token, b.name, req.user.id)));
     // Pull just these boards now, so their jobs show up straight away.
     const synced = await syncBoards(boards);
     res.json({ found: boards.map((b) => ({ ...b, platform: ATS_LABELS[b.ats] })), synced });
@@ -198,9 +198,9 @@ export function createApp() {
   }));
 
   app.get('/api/jobs/:id', wrap(async (req, res) => {
-    const job = await getJob(req.user.id, toNumber(req.params.id));
+    const [job, profile] = await Promise.all([getJob(req.user.id, toNumber(req.params.id)), getProfile(req.user.id)]);
     if (!job) return res.status(404).json({ error: 'This job is no longer available' });
-    res.json({ ...job, match_score: matchScore(job, await getProfile(req.user.id)) });
+    res.json({ ...job, match_score: matchScore(job, profile) });
   }));
 
   // ---- ATS check and tailored resume for one job ----
@@ -280,8 +280,10 @@ export function createApp() {
   app.get('/api/applications/:id', wrap(async (req, res) => {
     const found = await getApplication(toNumber(req.params.id), req.user.id);
     if (!found) return res.status(404).json({ error: 'Not found' });
-    const events = await db.all('SELECT * FROM events WHERE application_id = ? ORDER BY id DESC', found.id);
-    const job = found.job_id ? await db.get('SELECT * FROM jobs WHERE id = ?', found.job_id) : null;
+    const [events, job] = await Promise.all([
+      db.all('SELECT * FROM events WHERE application_id = ? ORDER BY id DESC', found.id),
+      found.job_id ? db.get('SELECT * FROM jobs WHERE id = ?', found.job_id) : null,
+    ]);
     res.json({ ...found, events, job });
   }));
 
@@ -306,19 +308,23 @@ export function createApp() {
   // ---- Dashboard stats & activity ----
   app.get('/api/stats', wrap(async (req, res) => {
     const uid = req.user.id;
+    const [statusRows, days, profile] = await Promise.all([
+      db.all('SELECT status, COUNT(*) AS c FROM applications WHERE user_id = ? GROUP BY status', uid),
+      db.all(`SELECT to_char(d, 'YYYY-MM-DD') AS day, COUNT(*) AS c FROM (
+          SELECT (COALESCE(applied_at, created_at) AT TIME ZONE 'UTC')::date AS d FROM applications WHERE user_id = ?
+        ) t WHERE d >= (now() AT TIME ZONE 'UTC')::date - 13 GROUP BY d`, uid),
+      getProfile(uid),
+    ]);
     const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0]));
-    for (const r of await db.all('SELECT status, COUNT(*) AS c FROM applications WHERE user_id = ? GROUP BY status', uid)) byStatus[r.status] = r.c;
+    for (const r of statusRows) byStatus[r.status] = r.c;
     const submitted = ['applied', 'viewed', 'interview', 'offer', 'rejected'].reduce((n, s) => n + byStatus[s], 0);
     const responded = byStatus.viewed + byStatus.interview + byStatus.offer + byStatus.rejected;
-    const days = await db.all(`SELECT to_char(d, 'YYYY-MM-DD') AS day, COUNT(*) AS c FROM (
-        SELECT (COALESCE(applied_at, created_at) AT TIME ZONE 'UTC')::date AS d FROM applications WHERE user_id = ?
-      ) t WHERE d >= (now() AT TIME ZONE 'UTC')::date - 13 GROUP BY d`, uid);
+    const perDayCount = new Map(days.map((x) => [x.day, x.c]));
     const perDay = Array.from({ length: 14 }, (_, i) => {
       const d = new Date(Date.now() - (13 - i) * 864e5).toISOString().slice(0, 10);
-      return { day: d, count: days.find((x) => x.day === d)?.c || 0 };
+      return { day: d, count: perDayCount.get(d) || 0 };
     });
     const today = perDay[13].count;
-    const profile = await getProfile(uid);
     res.json({
       total: submitted,
       today,

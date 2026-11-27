@@ -598,8 +598,24 @@ function experienceMonths(text) {
  * What kind of professional the resume describes: { family, label, years, level, levelLabel, jobPattern }.
  * Role from the headline and job titles (most recent weighted most); years from the experience dates.
  */
+// The job list and its filter counts both ask for this on every request, so it is remembered per resume.
+// The month is part of the key because "– Present" ranges grow with the calendar.
+const DETECT_CACHE = new Map();
 export function detectResumeProfile(text = '', profile = {}) {
-  const r = parseResume(text, profile, {});
+  const now = new Date();
+  const key = JSON.stringify([text, profile.headline || '', profile.experience_years ?? '', now.getUTCFullYear() * 12 + now.getUTCMonth()]);
+  let detected = DETECT_CACHE.get(key);
+  if (!detected) {
+    detected = detectUncached(text, profile);
+    if (DETECT_CACHE.size >= 64) DETECT_CACHE.delete(DETECT_CACHE.keys().next().value);
+    DETECT_CACHE.set(key, detected);
+  }
+  return { ...detected };
+}
+
+function detectUncached(text, profile) {
+  // Only the headline is read from the profile (contact fields don't affect role or level).
+  const r = parseResume(text, { headline: profile.headline }, {});
   const titles = [r.headline, profile.headline, ...r.sections.filter((s) => s.title === 'Experience').flatMap((s) => s.items.map((it) => it.heading))].filter(Boolean);
   let best = null;
   for (const f of FAMILIES) {
